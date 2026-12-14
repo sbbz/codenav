@@ -22,6 +22,10 @@ Jump to definitions, find references, walk call hierarchies — on codebases the
 
 ## Install
 
+**Prebuilt:** each [release](https://github.com/sbbz/codenav/releases) has `codenav` for Linux and macOS (x86_64 and arm64) and the VS Code extension as a `.vsix`. Unpack the binary onto your `PATH`; install the extension with `code --install-extension codenav-<version>.vsix`.
+
+**From source:**
+
 **You need:** Rust **1.90+**, a C compiler (tree-sitter grammars are C), and — for the VS Code extension — Node 18+. CI runs on macOS and Linux.
 
 | Platform | C compiler |
@@ -221,6 +225,16 @@ cd editors/vscode && node test-protocol.mjs /path/to/linux   # 17 protocol tests
 ```
 
 These assert **top-N position**, not just presence — an answer you have to scroll to isn't navigation.
+
+CI runs fmt, clippy and the tests on Linux and macOS for every pushed commit.
+
+**Releasing:** set the same version in `Cargo.toml` (`[workspace.package]`) and `editors/vscode/package.json`, run `cargo build` and `npm install --package-lock-only` (in `editors/vscode`) so the lock files follow, commit, then tag and push:
+
+```bash
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+The release workflow refuses a tag that doesn't match both versions, runs CI, builds the four binaries and the `.vsix`, and publishes them with checksums as a GitHub release. A tag with a hyphen (`v0.2.0-rc.1`) is published as a pre-release.
 
 ---
 
