@@ -82,6 +82,12 @@ function binaryPath(): string {
   return vscode.workspace.getConfiguration("codenav").get<string>("binaryPath") || "codenav";
 }
 
+/** Flags every build takes, whether the server's watcher or the command runs it. */
+function indexArgs(): string[] {
+  const gi = vscode.workspace.getConfiguration("codenav").get<boolean>("respectGitignore", false);
+  return gi ? ["--respect-gitignore"] : [];
+}
+
 /**
  * Starts a server for the workspace. Unless auto-indexing is off, the server
  * watches the tree and rebuilds the index on every change, reporting each
@@ -103,7 +109,7 @@ function startClient(): Client {
       }
       updateStatus();
     },
-    auto ? [] : ["--no-watch"],
+    [...(auto ? [] : ["--no-watch"]), ...indexArgs()],
   );
   c.start();
   return c;
@@ -128,7 +134,11 @@ export function activate(context: vscode.ExtensionContext) {
 
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((e) => {
-      if (e.affectsConfiguration("codenav.autoIndex") || e.affectsConfiguration("codenav.binaryPath")) {
+      if (
+        e.affectsConfiguration("codenav.autoIndex") ||
+        e.affectsConfiguration("codenav.binaryPath") ||
+        e.affectsConfiguration("codenav.respectGitignore")
+      ) {
         restart();
       }
     }),
@@ -298,7 +308,7 @@ function buildIndex() {
   // Run in a terminal rather than a progress bar: the build prints per-phase
   // timings that are worth seeing. The server picks up the result on its own,
   // and a build it is already running makes this one wait rather than clash.
-  term.sendText(`${binaryPath()} index .`);
+  term.sendText([binaryPath(), "index", ".", ...indexArgs()].join(" "));
 }
 
 export function deactivate() {

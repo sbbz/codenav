@@ -1,6 +1,7 @@
 pub mod directives;
 pub mod expand;
 pub mod files;
+pub mod gitignore;
 pub mod global;
 pub mod graph;
 pub mod incr;

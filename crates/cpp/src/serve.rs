@@ -64,8 +64,9 @@ fn emit(v: &Value) -> std::io::Result<()> {
 /// Serves the index in `dir`. With `watch`, also keeps it current with the tree
 /// at that root, announcing each build as `{"event": "indexing"}` and then
 /// `{"event": "indexed", ...}` — lines without an `id`, which a client that
-/// does not know them simply drops.
-pub fn run(dir: &Path, watch: Option<&Path>) -> std::io::Result<()> {
+/// does not know them simply drops. `respect_gitignore` is passed to the
+/// watcher's builds.
+pub fn run(dir: &Path, watch: Option<&Path>, respect_gitignore: bool) -> std::io::Result<()> {
     let live = Arc::new(Live {
         dir: dir.to_path_buf(),
         state: Mutex::new((None, None)),
@@ -73,7 +74,7 @@ pub fn run(dir: &Path, watch: Option<&Path>) -> std::io::Result<()> {
 
     let _watcher = watch.and_then(|root| {
         let l = Arc::clone(&live);
-        let started = crate::watch::start(root, move |status| {
+        let started = crate::watch::start(root, respect_gitignore, move |status| {
             let ev = match status {
                 Status::Indexing => json!({ "event": "indexing" }),
                 Status::Indexed { ok, secs, summary } => {
