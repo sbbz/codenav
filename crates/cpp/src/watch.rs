@@ -9,11 +9,16 @@
 //! coalesced event there can delay an update but never lose one. A burst — a
 //! branch switch touches thousands of files — becomes a single build.
 //!
+//! With `respect_gitignore`, events for ignored paths are dropped as the walk
+//! would drop the files, and an edit to an ignore file means walking, since it
+//! can add or remove any number of files at once.
+//!
 //! The build runs as a child process rather than on a thread. A full rebuild's
 //! peak memory would otherwise stay with a long-lived server after the build
 //! finished, and a crash in the indexer would take the server down with it.
 
 use crate::files::is_source;
+use crate::gitignore::{is_ignore_file, GitIgnores};
 use crate::INDEX_DIR;
 use notify::{EventKind, RecursiveMode, Watcher as _};
 use std::collections::BTreeSet;
@@ -52,7 +57,12 @@ pub struct Watcher {
 /// Watches `root` and keeps its index current, reporting each build through
 /// `on_status`. Builds once immediately, to catch up on anything that changed
 /// while nothing was watching — or to create the index if there is none.
-pub fn start(root: &Path, on_status: impl Fn(Status) + Send + 'static) -> notify::Result<Watcher> {
+/// `respect_gitignore` is handed to every build, and filters events to match.
+pub fn start(
+    root: &Path,
+    respect_gitignore: bool,
+    on_status: impl Fn(Status) + Send + 'static,
+) -> notify::Result<Watcher> {
     let root = root.to_path_buf();
     // Backends report canonical paths (FSEvents resolves /var to /private/var),
     // so filtering against a non-canonical root would match nothing.
@@ -60,10 +70,15 @@ pub fn start(root: &Path, on_status: impl Fn(Status) + Send + 'static) -> notify
 
     let (tx, rx) = mpsc::channel::<Change>();
     let filter_root = canon.clone();
+    let mut ignores = if respect_gitignore {
+        Some(GitIgnores::new(&canon)?)
+    } else {
+        None
+    };
     let mut inner = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         match res {
             Ok(ev) => {
-                for c in classify(&filter_root, &ev) {
+                for c in classify(&filter_root, &ev, ignores.as_mut()) {
                     let _ = tx.send(c);
                 }
             }
@@ -105,7 +120,7 @@ pub fn start(root: &Path, on_status: impl Fn(Status) + Send + 'static) -> notify
             // Anything arriving from here on queues up and triggers one more
             // build afterwards, so a change made mid-build is never missed.
             on_status(Status::Indexing);
-            on_status(build(&root, hint));
+            on_status(build(&root, respect_gitignore, hint));
         }
     });
 
@@ -130,7 +145,7 @@ fn take(c: Change, walk: &mut bool, paths: &mut BTreeSet<String>) {
     }
 }
 
-fn classify(root: &Path, ev: &notify::Event) -> Vec<Change> {
+fn classify(root: &Path, ev: &notify::Event, mut ignores: Option<&mut GitIgnores>) -> Vec<Change> {
     // inotify reports opens and reads, and a build reads every source file —
     // so counting them made each build trigger the next, forever. A write is
     // always also reported as a modify or create, so nothing real is lost.
@@ -142,14 +157,24 @@ fn classify(root: &Path, ev: &notify::Event) -> Vec<Change> {
     }
     ev.paths
         .iter()
-        .filter_map(|p| classify_path(root, p))
+        .filter_map(|p| classify_path(root, p, ignores.as_deref_mut()))
         .collect()
 }
 
-fn classify_path(root: &Path, p: &Path) -> Option<Change> {
+fn classify_path(root: &Path, p: &Path, ignores: Option<&mut GitIgnores>) -> Option<Change> {
     let Ok(rel) = p.strip_prefix(root) else {
         return Some(Change::Walk);
     };
+    if let Some(ignores) = ignores {
+        // Checked before the `.git` rule below: `.git/info/exclude` lives there.
+        if is_ignore_file(rel) {
+            ignores.reload();
+            return Some(Change::Walk);
+        }
+        if ignores.is_ignored(p, p.is_dir()) {
+            return None;
+        }
+    }
     if rel
         .components()
         .any(|c| c.as_os_str() == INDEX_DIR || c.as_os_str() == ".git")
@@ -168,7 +193,7 @@ fn classify_path(root: &Path, p: &Path) -> Option<Change> {
 
 /// Runs `codenav index .`, handing it the changed paths when events named
 /// them all, so it can skip the walk.
-fn build(root: &Path, hint: Option<BTreeSet<String>>) -> Status {
+fn build(root: &Path, respect_gitignore: bool, hint: Option<BTreeSet<String>>) -> Status {
     let t = Instant::now();
     let log_path = root.join(INDEX_DIR).join(LOG);
     let ran = (|| {
@@ -176,6 +201,9 @@ fn build(root: &Path, hint: Option<BTreeSet<String>>) -> Status {
         let log = std::fs::File::create(&log_path)?;
         let mut cmd = Command::new(std::env::current_exe()?);
         cmd.arg("index").arg(".").current_dir(root);
+        if respect_gitignore {
+            cmd.arg("--respect-gitignore");
+        }
         cmd.stdout(Stdio::null()).stderr(log);
         if hint.is_some() {
             cmd.arg("--paths-from-stdin").stdin(Stdio::piped());
@@ -224,6 +252,10 @@ mod tests {
         Some(Change::Path(p.to_string()))
     }
 
+    fn classify_path_plain(root: &Path, p: &Path) -> Option<Change> {
+        classify_path(root, p, None)
+    }
+
     #[test]
     fn source_edits_are_named_and_everything_else_walks_or_is_ignored() {
         let d = std::env::temp_dir().join(format!("codenav-watch-{}", std::process::id()));
@@ -232,26 +264,26 @@ mod tests {
         std::fs::write(d.join("Makefile"), b"").unwrap();
 
         // Named the way the walk names them, so the build can look them up.
-        assert_eq!(classify_path(&d, &d.join("src/a.c")), path("./src/a.c"));
-        assert_eq!(classify_path(&d, &d.join("lib/x.py")), path("./lib/x.py"));
+        assert_eq!(classify_path_plain(&d, &d.join("src/a.c")), path("./src/a.c"));
+        assert_eq!(classify_path_plain(&d, &d.join("lib/x.py")), path("./lib/x.py"));
         // Our own writes must not retrigger a build, or it never settles.
         assert_eq!(
-            classify_path(&d, &d.join(".codenav/main-3/names.fst")),
+            classify_path_plain(&d, &d.join(".codenav/main-3/names.fst")),
             None
         );
-        assert_eq!(classify_path(&d, &d.join(".git/index")), None);
+        assert_eq!(classify_path_plain(&d, &d.join(".git/index")), None);
         // An existing non-source file cannot change the index...
-        assert_eq!(classify_path(&d, &d.join("Makefile")), None);
+        assert_eq!(classify_path_plain(&d, &d.join("Makefile")), None);
         // ...but a directory, or something that vanished, might hold sources,
         // and only a walk can say which.
-        assert_eq!(classify_path(&d, &d.join("src")), Some(Change::Walk));
+        assert_eq!(classify_path_plain(&d, &d.join("src")), Some(Change::Walk));
         assert_eq!(
-            classify_path(&d, &d.join("renamed-away")),
+            classify_path_plain(&d, &d.join("renamed-away")),
             Some(Change::Walk)
         );
         // Outside the tree means the paths are not what we think: walk.
         assert_eq!(
-            classify_path(&d, Path::new("/elsewhere/a.c")),
+            classify_path_plain(&d, Path::new("/elsewhere/a.c")),
             Some(Change::Walk)
         );
     }
@@ -262,14 +294,13 @@ mod tests {
         let d = Path::new("/tree");
         let at = |kind| notify::Event::new(kind).add_path(d.join("src/a.c"));
         // The build itself opens every file; on inotify that is an event.
-        assert!(classify(d, &at(EventKind::Access(AccessKind::Open(AccessMode::Any)))).is_empty());
-        assert!(classify(
-            d,
-            &at(EventKind::Access(AccessKind::Close(AccessMode::Read)))
-        )
-        .is_empty());
+        let open = at(EventKind::Access(AccessKind::Open(AccessMode::Any)));
+        assert!(classify(d, &open, None).is_empty());
+        let closed = at(EventKind::Access(AccessKind::Close(AccessMode::Read)));
+        assert!(classify(d, &closed, None).is_empty());
+        let written = at(EventKind::Modify(ModifyKind::Data(DataChange::Any)));
         assert_eq!(
-            classify(d, &at(EventKind::Modify(ModifyKind::Data(DataChange::Any)))),
+            classify(d, &written, None),
             vec![Change::Path("./src/a.c".into())]
         );
     }
@@ -277,6 +308,41 @@ mod tests {
     #[test]
     fn a_rescan_request_means_walk() {
         let ev = notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
-        assert_eq!(classify(Path::new("/tree"), &ev), vec![Change::Walk]);
+        assert_eq!(classify(Path::new("/tree"), &ev, None), vec![Change::Walk]);
+    }
+
+    #[test]
+    fn ignored_paths_are_dropped_and_ignore_files_walk() {
+        let d = std::env::temp_dir().join(format!("codenav-watch-gi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".git/info")).unwrap();
+        std::fs::create_dir_all(d.join("build")).unwrap();
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join(".gitignore"), "build/\n").unwrap();
+        std::fs::write(d.join("build/gen.h"), b"").unwrap();
+        std::fs::write(d.join("src/a.c"), b"").unwrap();
+        let d = d.canonicalize().unwrap();
+        let mut g = GitIgnores::new(&d).unwrap();
+
+        assert_eq!(classify_path(&d, &d.join("build/gen.h"), Some(&mut g)), None);
+        // The build directory itself, created or removed, is ignored too.
+        assert_eq!(classify_path(&d, &d.join("build"), Some(&mut g)), None);
+        assert_eq!(
+            classify_path(&d, &d.join("src/a.c"), Some(&mut g)),
+            path("./src/a.c")
+        );
+        // Any ignore file may add or remove files anywhere: only a walk knows.
+        for f in [".gitignore", "src/.gitignore", ".git/info/exclude"] {
+            assert_eq!(classify_path(&d, &d.join(f), Some(&mut g)), Some(Change::Walk));
+        }
+        // ...and the matcher sees the new rules afterwards.
+        std::fs::write(d.join(".gitignore"), "").unwrap();
+        classify_path(&d, &d.join(".gitignore"), Some(&mut g));
+        assert_eq!(
+            classify_path(&d, &d.join("build/gen.h"), Some(&mut g)),
+            path("./build/gen.h")
+        );
+        // Toggle off: ignore files are plain non-sources again.
+        assert_eq!(classify_path(&d, &d.join(".gitignore"), None), None);
     }
 }

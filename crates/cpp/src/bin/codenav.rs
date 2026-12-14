@@ -11,6 +11,7 @@
 
 use codenav_cpp::expand::{Expander, Keywords};
 use codenav_cpp::files::{is_source, FileId, FileRegistry, Resolver};
+use codenav_cpp::gitignore::GitIgnores;
 use codenav_cpp::global::{collect_defines, GlobalMacros, ScopedMacros};
 use codenav_cpp::graph::{scan_includes, IncludeGraph, RawInclude};
 use codenav_cpp::incremental::strip_directives;
@@ -35,6 +36,7 @@ use tree_sitter::Parser;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let respect_gitignore = args.iter().any(|a| a == "--respect-gitignore");
     let Some(cmd) = args.first().map(|s| s.as_str()) else {
         usage();
         return ExitCode::FAILURE;
@@ -61,7 +63,7 @@ fn main() -> ExitCode {
                     .filter(|l| !l.is_empty())
                     .collect::<Vec<String>>()
             });
-            match build_index(&root, hint) {
+            match build_index(&root, respect_gitignore, hint) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("index failed: {e}");
@@ -76,7 +78,8 @@ fn main() -> ExitCode {
                 eprintln!("no index found; run `codenav index <dir>` first");
                 return ExitCode::FAILURE;
             }
-            match codenav_cpp::serve::run(&dir, watch.then_some(root.as_path())) {
+            let watch_root = watch.then_some(root.as_path());
+            match codenav_cpp::serve::run(&dir, watch_root, respect_gitignore) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("serve failed: {e}");
@@ -87,7 +90,7 @@ fn main() -> ExitCode {
         "watch" => {
             let (root, _) = locate();
             let shown = root.display().to_string();
-            let started = codenav_cpp::watch::start(&root, move |status| {
+            let started = codenav_cpp::watch::start(&root, respect_gitignore, move |status| {
                 if let codenav_cpp::watch::Status::Indexed { ok: true, secs, .. } = status {
                     eprintln!("-- up to date ({secs:.1}s); watching {shown}");
                 }
@@ -173,6 +176,9 @@ fn usage() {
          \x20                          the tree unless --no-watch\n\
          \x20 codenav diagnose <file>  show where the parse breaks (--dump for text)\n\
          \x20 codenav version          print the version\n\n\
+         indexing (index, watch, serve):\n\
+         \x20 --respect-gitignore      skip files ignored by .gitignore,\n\
+         \x20                          .git/info/exclude and global excludes\n\n\
          ranking:\n\
          \x20 --from <file>            rank by what <file> actually includes\n\
          \x20 --arch <name>            prefer arch/<name>/ over other arches"
@@ -200,7 +206,11 @@ fn index_dir() -> PathBuf {
     locate().1
 }
 
-fn build_index(root: &Path, hint: Option<Vec<String>>) -> std::io::Result<()> {
+fn build_index(
+    root: &Path,
+    respect_gitignore: bool,
+    hint: Option<Vec<String>>,
+) -> std::io::Result<()> {
     let t_all = Instant::now();
 
     // Held to the end, so a second build — the server's watcher and a terminal,
@@ -237,9 +247,19 @@ fn build_index(root: &Path, hint: Option<Vec<String>>) -> std::io::Result<()> {
                 })
                 .collect();
             let named = hint.len();
+            // The walk would not see an ignored file, so neither does this.
+            let mut ignores = if respect_gitignore {
+                Some((root.canonicalize()?, GitIgnores::new(root)?))
+            } else {
+                None
+            };
             for p in hint {
                 let path = Path::new(&p);
-                match (is_source(path) && path.is_file())
+                let ignored = ignores.as_mut().is_some_and(|(abs, g)| {
+                    let rel = path.strip_prefix(".").unwrap_or(path);
+                    g.is_ignored(&abs.join(rel), path.is_dir())
+                });
+                match (is_source(path) && !ignored && path.is_file())
                     .then(|| manifest::rescan(path, m.get(&p)))
                     .flatten()
                 {
@@ -277,9 +297,16 @@ fn build_index(root: &Path, hint: Option<Vec<String>>) -> std::io::Result<()> {
         }
     }
 
-    // No filters: every source under the root, exactly as the watcher sees it.
+    // No filters but, if asked, git's ignore rules: every source under the
+    // root, exactly as the watcher sees it. `GitIgnores` mirrors these settings
+    // for single paths; change them together.
     let paths: Vec<PathBuf> = ignore::WalkBuilder::new(root)
         .standard_filters(false)
+        .git_ignore(respect_gitignore)
+        .git_exclude(respect_gitignore)
+        .git_global(respect_gitignore)
+        .require_git(false)
+        .parents(true)
         .build()
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()))

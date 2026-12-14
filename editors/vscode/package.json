@@ -53,6 +53,11 @@
           "default": true,
           "description": "Keep the index current automatically: the server watches the workspace and re-indexes on every change, including edits made outside VS Code. Turn off to index only via codenav: Build/Rebuild Index."
         },
+        "codenav.respectGitignore": {
+          "type": "boolean",
+          "default": false,
+          "description": "Skip files ignored by .gitignore, .git/info/exclude and your global git excludes. Off by default: generated headers often live in ignored build directories, and resolving includes needs them. Changing this restarts the server, which re-walks the tree."
+        },
         "codenav.arch": {
           "type": "string",
           "default": "",

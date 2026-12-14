@@ -85,6 +85,7 @@ Open a C or Python file and you're done. The extension starts `codenav serve`, w
 |---|---|---|
 | `codenav.binaryPath` | `codenav` | Point it at `target/release/codenav` if you develop codenav itself, so it never goes stale. After replacing the binary, run **codenav: Restart Server**. |
 | `codenav.autoIndex` | `true` | Turn off to index only via **codenav: Build/Rebuild Index**. |
+| `codenav.respectGitignore` | `false` | Skip files git ignores. See [Which files](#which-files). |
 | `codenav.arch` | inferred | Preferred `arch/<name>/`, e.g. `x86_64`. |
 | `codenav.maxReferences` | `5000` | Cap on references returned for one symbol. |
 
@@ -165,9 +166,21 @@ Most tools need `-I` and `-D` flags. codenav infers them:
 
 ---
 
+## Which files
+
+Every `.c`, `.h` and `.py` under the root, ignored by git or not: generated
+headers usually live in ignored build directories, and the preprocessor needs
+them to resolve includes and macros. To leave out what git ignores — vendored
+trees, virtualenvs, build output you don't want ranked — pass
+`--respect-gitignore` to `index`, `watch` and `serve` (in VS Code, set
+`codenav.respectGitignore`). That applies `.gitignore` files in the tree and its
+parents up to the repository top, `.git/info/exclude`, and your global excludes.
+Use the same setting for every build of one index: a build with the other
+setting adds or drops the difference.
+
 ## Staying current
 
-`codenav serve` (what the editor runs) and `codenav watch` watch the tree with the OS's native file events and re-index after every change. The watcher tells the build which files changed, so it never walks the tree for an ordinary save. Without either, run `codenav index .` again — it only redoes what changed.
+`codenav serve` (what the editor runs) and `codenav watch` watch the tree with the OS's native file events and re-index after every change. The watcher tells the build which files changed, so it never walks the tree for an ordinary save. With `--respect-gitignore`, saves under ignored paths don't trigger a build, and editing any ignore file re-walks the tree. Without either, run `codenav index .` again — it only redoes what changed.
 
 | Change (Linux kernel) | Re-index |
 |---|---|
