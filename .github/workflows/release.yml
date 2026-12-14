@@ -1,0 +1,130 @@
+name: Release
+
+# Pushing a tag like v0.2.0 runs the full CI, builds `codenav` for Linux and
+# macOS plus the VS Code extension, and publishes them as a GitHub release.
+# A tag with a hyphen (v0.2.0-rc.1) becomes a pre-release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Fail in seconds, not after the builds, when the tag and the manifests
+  # disagree: the binary would report one version and the release another.
+  version:
+    name: Check versions
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          cargo=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          ext=$(node -p "require('./editors/vscode/package.json').version")
+          echo "tag $tag, Cargo.toml $cargo, package.json $ext"
+          if [ "$tag" != "$cargo" ] || [ "$tag" != "$ext" ]; then
+            echo "::error::tag v$tag must match the workspace version ($cargo) and the extension version ($ext)"
+            exit 1
+          fi
+          echo "version=$tag" >> "$GITHUB_OUTPUT"
+
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 22.04, not latest: the binary needs at least the glibc it was
+          # built against, and older is more widely runnable.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          # Cross-built on Apple silicon; tree-sitter's C builds with the
+          # same clang for either arch.
+          - target: x86_64-apple-darwin
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo build --release --locked -p codenav-cpp --bin codenav --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          name="codenav-v${{ needs.version.outputs.version }}-${{ matrix.target }}"
+          mkdir "$name"
+          cp "target/${{ matrix.target }}/release/codenav" README.md LICENSE-MIT LICENSE-APACHE "$name/"
+          tar -czf "$name.tar.gz" "$name"
+          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.target }}
+          path: codenav-*.tar.gz*
+          if-no-files-found: error
+
+  vsix:
+    name: Package VS Code extension
+    needs: version
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: editors/vscode
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm ci
+      # The licenses live at the repository root; without --skip-license vsce
+      # stops to ask whether to continue.
+      - run: npx --yes @vscode/vsce@3.2.1 package --skip-license --out "codenav-${{ needs.version.outputs.version }}.vsix"
+      - run: shasum -a 256 codenav-*.vsix > "codenav-${{ needs.version.outputs.version }}.vsix.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vsix
+          path: editors/vscode/codenav-*.vsix*
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: [version, ci, build, vsix]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l dist
+          flags=()
+          case "$GITHUB_REF_NAME" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "codenav $GITHUB_REF_NAME" \
+            --generate-notes \
+            --verify-tag \
+            "${flags[@]}"
